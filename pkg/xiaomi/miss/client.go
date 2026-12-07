@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"net/url"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/tutk"
@@ -72,7 +76,10 @@ func NewClient(rawURL string) (*Client, error) {
 		return nil, err
 	}
 
-	return &Client{Conn: conn, key: key, model: model, subdid: query.Get("subdid")}, nil
+	client := &Client{Conn: conn, key: key, model: model, subdid: query.Get("subdid")}
+	client.startCommandLoop()
+	client.startRDTLoop()
+	return client, nil
 }
 
 type Client struct {
@@ -80,6 +87,141 @@ type Client struct {
 	key    []byte
 	model  string
 	subdid string // camera DID behind a hub (mxiang.camera.mwc10)
+
+	reqMu     sync.Mutex  // one request/response exchange at a time
+	rdtMu     sync.Mutex  // one RDT request at a time
+	rdt       chan []byte // decrypted RDT messages (rdt.go)
+	onCommand atomic.Pointer[func(cmd uint32, data []byte)]
+}
+
+// startCommandLoop reads every command response of the session (e.g. motor 0x113).
+// Without it the responses fill the command queue (AlexxIT/go2rtc#2489), and
+// Request could never see the answer it waits for.
+func (c *Client) startCommandLoop() {
+	_, isCS2 := c.Conn.(*cs2.Conn)
+	go func() {
+		for {
+			cmd, data, err := c.Conn.ReadCommand()
+			if err != nil {
+				return
+			}
+			if isCS2 {
+				cmd = bits.ReverseBytes32(cmd) // cs2 reads the big endian code as little endian
+			}
+			if cmd == cmdEncoded {
+				if data, err = crypto.Decode(data, c.key); err != nil || len(data) < 4 {
+					continue
+				}
+				cmd, data = binary.BigEndian.Uint32(data), data[4:]
+			}
+			if f := c.onCommand.Load(); f != nil {
+				(*f)(cmd, data)
+			}
+		}
+	}()
+}
+
+// Command sends a MISS command with JSON params, like sendP2PCommandToDevice in the
+// Mi Home camera plugins. Callers build params themselves from validated numbers.
+func (c *Client) Command(cmd uint32, params string) error {
+	data := binary.BigEndian.AppendUint32(nil, cmd)
+	data = append(data, params...)
+	return c.WriteCommand(data)
+}
+
+// RequestMatch sends a command and waits for the response with code resp for which
+// match returns true (the camera may repeat old responses).
+func (c *Client) RequestMatch(cmd uint32, params string, resp uint32, match func([]byte) bool, timeout time.Duration) ([]byte, error) {
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
+	ch := make(chan []byte, 1)
+	f := func(code uint32, data []byte) {
+		if code == resp && (match == nil || match(data)) {
+			select {
+			case ch <- data:
+			default:
+			}
+		}
+	}
+	c.onCommand.Store(&f)
+	defer c.onCommand.Store(nil)
+	if err := c.Command(cmd, params); err != nil {
+		return nil, err
+	}
+	select {
+	case data := <-ch:
+		return data, nil
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("miss: no response 0x%x", resp)
+	}
+}
+
+// Motor operations, the same as the Mi Home app sends (cmdMotorReq).
+const (
+	MotorLeft  = 1
+	MotorRight = 2
+	MotorUp    = 3
+	MotorDown  = 4
+	MotorStop  = -1001
+)
+
+// Motor moves a pan/tilt camera one step (or stops it).
+func (c *Client) Motor(operation int) error {
+	switch operation {
+	case MotorLeft, MotorRight, MotorUp, MotorDown, MotorStop:
+	default:
+		return fmt.Errorf("miss: wrong motor operation %d", operation)
+	}
+	return c.Command(cmdMotorReq, fmt.Sprintf(`{"operation":%d}`, operation))
+}
+
+const cmdZoomReq = 530 // {"value": zoom*10}, Hualai cameras (CW700S)
+
+// Zoom sets the camera's own zoom, value 10 (1x) - 90 (9x).
+func (c *Client) Zoom(value int) error {
+	if value < 10 || value > 90 {
+		return fmt.Errorf("miss: wrong zoom %d", value)
+	}
+	return c.Command(cmdZoomReq, fmt.Sprintf(`{"value":%d}`, value))
+}
+
+// StartPlayback plays the SD card recording that starts exactly at `start` (unix
+// seconds, from SDFiles) at speed 1, 2, 4, 8 or 16. The camera answers only for the
+// exact start of a recorded file (files are ~60 s); it returns the file duration.
+func (c *Client) StartPlayback(start int64, speed, channel int) (int64, error) {
+	switch speed {
+	case 1, 2, 4, 8, 16:
+	default:
+		return 0, fmt.Errorf("miss: wrong playback speed %d", speed)
+	}
+	if start <= 0 || channel < 0 || channel > 9 {
+		return 0, errors.New("miss: wrong playback start or channel")
+	}
+	type answer struct {
+		ID        int64  `json:"id"`
+		Status    string `json:"status"`
+		StartTime int64  `json:"starttime"`
+		Duration  int64  `json:"duration"`
+	}
+	parse := func(b []byte) (a answer, ok bool) {
+		ok = json.Unmarshal(bytes.TrimRight(b, "\x00 "), &a) == nil
+		return
+	}
+	params := fmt.Sprintf(
+		`{"sessionid":%d,"starttime":%d,"endtime":0,"autoswitchtolive":0,"offset":0,"speed":%d,"avchannelmerge":1,"channel":%d}`,
+		start, start, speed, channel)
+	data, err := c.RequestMatch(cmdPlaybackReq, params, cmdPlaybackRes, func(b []byte) bool {
+		a, ok := parse(b)
+		return ok && a.ID == start
+	}, 5*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	a, _ := parse(data)
+	if a.Status != "filefound" {
+		return 0, fmt.Errorf("miss: no SD recording starts at %d (%.40s)", start, a.Status)
+	}
+	return a.Duration, nil
 }
 
 const (

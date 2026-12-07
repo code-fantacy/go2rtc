@@ -30,7 +30,7 @@ func Dial(host, transport string) (*Conn, error) {
 		Conn:  conn,
 		isTCP: isTCP,
 		channels: [4]*dataChannel{
-			newDataChannel(0, 10), nil, media, audio,
+			newDataChannel(0, 10), newDataChannel(250, 100), media, audio,
 		},
 	}
 	go c.worker()
@@ -46,6 +46,7 @@ type Conn struct {
 	err    error
 	seqCh0 uint16
 	seqCh3 uint16
+	seqCh1 uint16 // RDT channel (SD card file list)
 
 	channels [dataChannels]*dataChannel
 
@@ -116,8 +117,11 @@ func handshake(host, transport string) (net.Conn, error) {
 
 func (c *Conn) worker() {
 	defer func() {
-		c.channels[0].Close()
-		c.channels[2].Close()
+		for _, ch := range c.channels[:3] { // channel 3 shares the queue of channel 2
+			if ch != nil {
+				ch.Close()
+			}
+		}
 	}()
 
 	var keepaliveTS time.Time
@@ -263,6 +267,34 @@ func (c *Conn) WriteCommand(cmd uint32, data []byte) error {
 			return fmt.Errorf("%s: can't send command %d", "cs2", cmd)
 		}
 	}
+}
+
+// ReadRDT returns the next message of the RDT channel (channel 1), still encrypted.
+// Mi Home uses this channel for the SD card file list.
+func (c *Conn) ReadRDT() ([]byte, error) {
+	data, ok := c.channels[1].Pop()
+	if !ok {
+		return nil, c.Error()
+	}
+	return data, nil
+}
+
+// WriteRDT sends one message on the RDT channel: size (uint32 BE) + data.
+func (c *Conn) WriteRDT(data []byte) error {
+	c.cmdMu.Lock()
+	defer c.cmdMu.Unlock()
+	req := make([]byte, 12+len(data))
+	req[0] = magic
+	req[1] = msgDrw
+	binary.BigEndian.PutUint16(req[2:], uint16(8+len(data)))
+	req[4] = magicDrw
+	req[5] = 1
+	binary.BigEndian.PutUint16(req[6:], c.seqCh1)
+	c.seqCh1++
+	binary.BigEndian.PutUint32(req[8:], uint32(len(data)))
+	copy(req[12:], data)
+	_, err := c.Conn.Write(req)
+	return err
 }
 
 const hdrSize = 32

@@ -48,6 +48,7 @@ func Init() {
 	})
 
 	api.HandleFunc("api/xiaomi", apiXiaomi)
+	initControl()
 }
 
 var log zerolog.Logger
