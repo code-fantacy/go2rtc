@@ -20,6 +20,7 @@ func initControl() {
 	api.HandleFunc("api/xiaomi/zoom", apiZoom)
 	api.HandleFunc("api/xiaomi/sdfiles", apiSDFiles)
 	api.HandleFunc("api/xiaomi/sdevents", apiSDEvents)
+	api.HandleFunc("api/xiaomi/playback", apiPlayback)
 }
 
 type cameraControl interface {
@@ -27,6 +28,10 @@ type cameraControl interface {
 	Zoom(value int) error
 	SDFiles(timeout time.Duration) ([]miss.SDFile, error)
 	SDEvents(day string, timeout time.Duration) ([]miss.SDEvent, error)
+}
+
+type playbackControl interface {
+	Playback(start int64, speed, offset int) error
 }
 
 var errNotConnected = errors.New("camera is not connected (open the stream first)")
@@ -134,4 +139,39 @@ func apiSDEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	api.ResponseJSON(w, events)
+}
+
+// POST /api/xiaomi/playback?src=<stream>&start=<unix file start>&speed=1|2|4|8|16[&offset=n]
+// Moves the SD card playback of a stream that is already playing back (same session).
+func apiPlayback(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	query := r.URL.Query()
+	start, err1 := strconv.ParseInt(query.Get("start"), 10, 64)
+	speed, err2 := strconv.Atoi(query.Get("speed"))
+	offset := 0
+	var err3 error
+	if s := query.Get("offset"); s != "" {
+		offset, err3 = strconv.Atoi(s)
+	}
+	if err1 != nil || err2 != nil || err3 != nil {
+		http.Error(w, "wrong start, speed or offset", http.StatusBadRequest)
+		return
+	}
+	stream := streams.Get(query.Get("src"))
+	if stream == nil {
+		http.Error(w, "no such stream", http.StatusNotFound)
+		return
+	}
+	for _, conn := range stream.Conns() {
+		if pb, ok := conn.(playbackControl); ok {
+			if err := pb.Playback(start, speed, offset); err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+			}
+			return
+		}
+	}
+	http.Error(w, errNotConnected.Error(), http.StatusNotFound)
 }

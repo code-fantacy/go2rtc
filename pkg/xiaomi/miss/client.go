@@ -188,13 +188,15 @@ func (c *Client) Zoom(value int) error {
 // StartPlayback plays the SD card recording that starts exactly at `start` (unix
 // seconds, from SDFiles) at speed 1, 2, 4, 8 or 16. The camera answers only for the
 // exact start of a recorded file (files are ~60 s); it returns the file duration.
-func (c *Client) StartPlayback(start int64, speed, channel int) (int64, error) {
+// offset is passed through as is (its unit and effect are being tested; 0 = file start).
+// Called again on an open session, it moves the playback (like Mi Home's seek).
+func (c *Client) StartPlayback(start int64, speed, channel, offset int) (int64, error) {
 	switch speed {
 	case 1, 2, 4, 8, 16:
 	default:
 		return 0, fmt.Errorf("miss: wrong playback speed %d", speed)
 	}
-	if start <= 0 || channel < 0 || channel > 9 {
+	if start <= 0 || channel < 0 || channel > 9 || offset < 0 || offset > 3600000 {
 		return 0, errors.New("miss: wrong playback start or channel")
 	}
 	type answer struct {
@@ -208,8 +210,8 @@ func (c *Client) StartPlayback(start int64, speed, channel int) (int64, error) {
 		return
 	}
 	params := fmt.Sprintf(
-		`{"sessionid":%d,"starttime":%d,"endtime":0,"autoswitchtolive":0,"offset":0,"speed":%d,"avchannelmerge":1,"channel":%d}`,
-		start, start, speed, channel)
+		`{"sessionid":%d,"starttime":%d,"endtime":0,"autoswitchtolive":0,"offset":%d,"speed":%d,"avchannelmerge":1,"channel":%d}`,
+		start, start, offset, speed, channel)
 	data, err := c.RequestMatch(cmdPlaybackReq, params, cmdPlaybackRes, func(b []byte) bool {
 		a, ok := parse(b)
 		return ok && a.ID == start
