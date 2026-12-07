@@ -61,6 +61,22 @@ func (s *Stream) SetSource(source string) {
 	}
 }
 
+// Conns returns the connected producers, so a module can send commands to a camera
+// over the session the stream already holds (cameras often allow only one session).
+func (s *Stream) Conns() []core.Producer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var conns []core.Producer
+	for _, prod := range s.producers {
+		prod.mu.Lock()
+		if prod.conn != nil {
+			conns = append(conns, prod.conn)
+		}
+		prod.mu.Unlock()
+	}
+	return conns
+}
+
 func (s *Stream) RemoveConsumer(cons core.Consumer) {
 	_ = cons.Stop()
 

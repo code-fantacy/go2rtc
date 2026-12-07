@@ -3,6 +3,7 @@ package miss
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -26,7 +27,12 @@ func Dial(rawURL string) (core.Producer, error) {
 	u, _ := url.Parse(rawURL)
 	query := u.Query()
 
-	err = client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
+	if start := query.Get("playback"); start != "" {
+		// SD card recording (from SDFiles) instead of live video
+		err = startPlayback(client, start, query.Get("speed"), query.Get("channel"))
+	} else {
+		err = client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
+	}
 	if err != nil {
 		_ = client.Close()
 		return nil, err
@@ -204,4 +210,43 @@ func (p *Producer) Stop() error {
 // TimeToRTP convert time in milliseconds to RTP time
 func TimeToRTP(timeMS, clockRate uint64) uint32 {
 	return uint32(timeMS * clockRate / 1000)
+}
+
+func startPlayback(client *Client, start, speed, channel string) error {
+	at, err := strconv.ParseInt(start, 10, 64)
+	if err != nil {
+		return fmt.Errorf("miss: wrong playback start: %w", err)
+	}
+	sp, ch := 1, 0
+	if speed != "" {
+		if sp, err = strconv.Atoi(speed); err != nil {
+			return fmt.Errorf("miss: wrong playback speed: %w", err)
+		}
+	}
+	if channel != "" {
+		if ch, err = strconv.Atoi(channel); err != nil {
+			return fmt.Errorf("miss: wrong playback channel: %w", err)
+		}
+	}
+	_, err = client.StartPlayback(at, sp, ch)
+	return err
+}
+
+// Motor, Zoom, SDFiles and SDEvents use this producer's session: the camera may
+// accept only one session, so a second one would drop the video.
+
+func (p *Producer) Motor(operation int) error {
+	return p.client.Motor(operation)
+}
+
+func (p *Producer) Zoom(value int) error {
+	return p.client.Zoom(value)
+}
+
+func (p *Producer) SDFiles(timeout time.Duration) ([]SDFile, error) {
+	return p.client.SDFiles(timeout)
+}
+
+func (p *Producer) SDEvents(day string, timeout time.Duration) ([]SDEvent, error) {
+	return p.client.SDEvents(day, timeout)
 }
