@@ -29,7 +29,7 @@ func Dial(rawURL string) (core.Producer, error) {
 
 	if start := query.Get("playback"); start != "" {
 		// SD card recording (from SDFiles) instead of live video
-		err = startPlayback(client, start, query.Get("speed"), query.Get("channel"))
+		err = startPlayback(client, start, query.Get("speed"), query.Get("channel"), query.Get("offset"))
 	} else {
 		err = client.StartMedia(query.Get("channel"), query.Get("subtype"), query.Get("audio"))
 	}
@@ -212,12 +212,12 @@ func TimeToRTP(timeMS, clockRate uint64) uint32 {
 	return uint32(timeMS * clockRate / 1000)
 }
 
-func startPlayback(client *Client, start, speed, channel string) error {
+func startPlayback(client *Client, start, speed, channel, offset string) error {
 	at, err := strconv.ParseInt(start, 10, 64)
 	if err != nil {
 		return fmt.Errorf("miss: wrong playback start: %w", err)
 	}
-	sp, ch := 1, 0
+	sp, ch, off := 1, 0, 0
 	if speed != "" {
 		if sp, err = strconv.Atoi(speed); err != nil {
 			return fmt.Errorf("miss: wrong playback speed: %w", err)
@@ -228,7 +228,19 @@ func startPlayback(client *Client, start, speed, channel string) error {
 			return fmt.Errorf("miss: wrong playback channel: %w", err)
 		}
 	}
-	_, err = client.StartPlayback(at, sp, ch)
+	if offset != "" {
+		if off, err = strconv.Atoi(offset); err != nil {
+			return fmt.Errorf("miss: wrong playback offset: %w", err)
+		}
+	}
+	_, err = client.StartPlayback(at, sp, ch, off)
+	return err
+}
+
+// Playback moves the SD card playback of this session (no new session: the camera
+// releases closed sessions slowly and allows only a few).
+func (p *Producer) Playback(start int64, speed, offset int) error {
+	_, err := p.client.StartPlayback(start, speed, 0, offset)
 	return err
 }
 
