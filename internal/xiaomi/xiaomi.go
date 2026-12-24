@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/internal/api"
 	"github.com/AlexxIT/go2rtc/internal/app"
@@ -77,12 +78,53 @@ func getCloud(userID string) (*xiaomi.Cloud, error) {
 	return cloud, nil
 }
 
+// relogins: the last time a user's expired session was dropped (see cloudRequest)
+var relogins map[string]time.Time
+
+// reloginEvery: at most one new sign-in per user in this time, so a passToken that
+// really stopped working doesn't send Xiaomi a sign-in for every stream retry
+const reloginEvery = time.Minute
+
+// isAuthError: Xiaomi refused the session (it expires after some days)
+func isAuthError(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "401")
+}
+
+// dropCloud forgets the user's session (only if it is still `cloud`) and says whether the
+// next getCloud may sign in again. Without this, an expired session was kept until restart.
+func dropCloud(userID string, cloud *xiaomi.Cloud, now time.Time) bool {
+	cloudsMu.Lock()
+	defer cloudsMu.Unlock()
+
+	if clouds[userID] != cloud {
+		return true // someone else already replaced it
+	}
+	if t, ok := relogins[userID]; ok && now.Sub(t) < reloginEvery {
+		return false
+	}
+	if relogins == nil {
+		relogins = map[string]time.Time{}
+	}
+	relogins[userID] = now
+	delete(clouds, userID)
+	return true
+}
+
 func cloudRequest(userID, region, apiURL, params string) ([]byte, error) {
 	cloud, err := getCloud(userID)
 	if err != nil {
 		return nil, err
 	}
-	return cloud.Request(GetBaseURL(region), apiURL, params, nil)
+	res, err := cloud.Request(GetBaseURL(region), apiURL, params, nil)
+	if isAuthError(err) && dropCloud(userID, cloud, time.Now()) {
+		// the session expired: sign in again with the saved passToken and retry once
+		log.Info().Str("user", userID).Msg("[xiaomi] session expired, signing in again")
+		if cloud, err = getCloud(userID); err != nil {
+			return nil, err
+		}
+		res, err = cloud.Request(GetBaseURL(region), apiURL, params, nil)
+	}
+	return res, err
 }
 
 func cloudUserRequest(user *url.Userinfo, apiURL, params string) ([]byte, error) {
@@ -334,6 +376,7 @@ func apiAuth(w http.ResponseWriter, r *http.Request) {
 		} else {
 			tokens[userID] = token
 		}
+		delete(clouds, userID) // a new sign-in replaces the old session too
 		cloudsMu.Unlock()
 
 		err = app.PatchConfig([]string{"xiaomi", userID}, token)
